@@ -4,15 +4,19 @@ Corresponds to TS: services/extractMemories/extractMemories.ts + prompts.ts.
 
 Runs after each completed turn in the REPL. Analyzes recent messages and
 saves any noteworthy information to the project memory directory.
+
+P3b: ExtractionCoordinator provides coalescing — serializes concurrent
+extraction requests and reruns if dirty flag set during execution.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import TYPE_CHECKING, Any
 
-from cc.memory.session_memory import load_memories, save_memory
+from cc.memory.session_memory import load_memories, save_memory, update_memory_index
 
 if TYPE_CHECKING:
 
@@ -20,11 +24,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Minimum new messages before triggering extraction
+# 触发记忆提取的最少新消息数阈值
+# 低于此数量说明对话还不够充分，提取意义不大，避免浪费 API 调用
 MIN_NEW_MESSAGES = 4
 
-# Extraction system prompt — corresponds to TS: services/extractMemories/prompts.ts
-# Uses the same four-type taxonomy and frontmatter format as the main system prompt.
+# 记忆提取的系统提示词 —— 对应 TS: services/extractMemories/prompts.ts
+# 采用与主系统提示词一致的四类记忆分类体系（user/feedback/project/reference）
+# 和 frontmatter 格式，确保提取结果能被后续 prompt 构建流程直接使用
 EXTRACTION_SYSTEM_PROMPT = """You are a memory extraction agent. Analyze the conversation below and determine if there is anything worth saving to persistent memory.
 
 ## What to save
@@ -96,25 +102,28 @@ async def extract_memories(
     """
     from cc.models.messages import AssistantMessage, UserMessage
 
-    # Count model-visible messages
+    # 只统计模型可见的消息（用户消息和助手消息），
+    # 过滤掉系统消息、压缩边界消息等对提取无意义的内容
     visible = [m for m in messages if isinstance(m, (UserMessage, AssistantMessage))]
     if new_message_count is None:
         new_message_count = len(visible)
 
+    # 新消息不足阈值则跳过，避免在短对话中浪费 API 调用
     if new_message_count < MIN_NEW_MESSAGES:
         return []
 
-    # Build context: recent messages as text + existing memories
+    # 加载当前项目已有的记忆，传给提取模型以避免重复保存
     existing = load_memories(cwd, claude_dir=claude_dir)
     existing_text = ""
     if existing:
+        # 只取每条记忆内容的前 100 字符作为摘要，控制 prompt 长度
         existing_text = "\n".join(f"- {m['name']}: {m['content'][:100]}" for m in existing)
 
-    # Build the conversation excerpt for the extractor
+    # 取最近 N 条可见消息构建提取上下文
     recent: list[Message] = list(visible[-new_message_count:])
     conversation_text = _format_messages_for_extraction(recent)
 
-    # Build the extraction prompt
+    # 组装发送给提取模型的用户提示词，包含已有记忆和最近对话两部分
     user_prompt = f"""## Existing memories
 
 {existing_text or "(none)"}
@@ -125,13 +134,14 @@ async def extract_memories(
 
 Analyze the above and extract any memories worth saving."""
 
-    # Call the model
+    # 调用模型执行提取（使用与主循环相同的 call_model 接口）
     from cc.core.events import TextDelta, TurnComplete
     from cc.models.messages import normalize_messages_for_api
 
     extract_messages: list[Message] = [UserMessage(content=user_prompt)]
     api_messages = normalize_messages_for_api(extract_messages)
 
+    # 逐块收集流式响应文本
     response_parts: list[str] = []
     try:
         async for event in call_model(
@@ -144,15 +154,16 @@ Analyze the above and extract any memories worth saving."""
             elif isinstance(event, TurnComplete):
                 break
     except Exception as e:
+        # 提取失败不应影响主对话流程，静默降级
         logger.warning("Memory extraction failed: %s", e)
         return []
 
     response = "".join(response_parts).strip()
 
-    # Parse the response
+    # 解析模型返回的 JSON，提取记忆条目
     saved_names: list[str] = []
     try:
-        # Extract JSON from response (may be wrapped in ```json blocks)
+        # 模型可能把 JSON 包裹在 ```json ``` 代码块中，需要剥离
         json_str = response
         if "```json" in json_str:
             json_str = json_str.split("```json")[1].split("```")[0]
@@ -166,18 +177,54 @@ Analyze the above and extract any memories worth saving."""
             name = mem.get("name", "")
             content = mem.get("content", "")
             if name and content:
+                # 将记忆内容写入独立的 .md 文件
                 save_memory(cwd, name, content, claude_dir=claude_dir)
+                # P3a: 同步更新 MEMORY.md 索引，使该记忆能出现在后续对话的系统提示中
+                description = _extract_description(content) or f"{mem.get('type', 'auto')} memory"
+                update_memory_index(cwd, name, description, claude_dir=claude_dir)
                 saved_names.append(name)
                 logger.info("Saved memory: %s", name)
 
     except (json.JSONDecodeError, KeyError, IndexError) as e:
+        # 解析失败说明模型输出格式不合规，属于正常情况（大多数轮次无可提取记忆）
         logger.debug("Could not parse extraction response: %s", e)
 
     return saved_names
 
 
+def _extract_description(content: str) -> str | None:
+    """Extract the 'description' field from memory frontmatter.
+
+    P3a: Used to populate the MEMORY.md index entry.
+    Memory files have YAML frontmatter like:
+    ---
+    name: ...
+    description: one-line description
+    type: ...
+    ---
+    """
+    # 通过 "---" 分隔符定位 YAML frontmatter 区域
+    if "---" not in content:
+        return None
+    parts = content.split("---", 2)
+    # 合法的 frontmatter 会产生至少 3 段（前空、frontmatter、正文）
+    if len(parts) < 3:
+        return None
+    frontmatter = parts[1]
+    # 逐行扫描 frontmatter，查找 description 字段
+    for line in frontmatter.strip().split("\n"):
+        line = line.strip()
+        if line.startswith("description:"):
+            return line[len("description:"):].strip()
+    return None
+
+
 def _format_messages_for_extraction(messages: list[Message]) -> str:
-    """Format messages into text for the extraction prompt."""
+    """Format messages into text for the extraction prompt.
+
+    将结构化的消息对象转换为纯文本，供提取模型阅读。
+    工具调用的具体内容被折叠为 [tool results]，因为提取关注的是对话语义而非工具细节。
+    """
     from cc.models.messages import AssistantMessage, UserMessage
 
     parts: list[str] = []
@@ -190,3 +237,92 @@ def _format_messages_for_extraction(messages: list[Message]) -> str:
             if text:
                 parts.append(f"Assistant: {text}")
     return "\n\n".join(parts)
+
+
+def _count_visible(messages: list[Message]) -> int:
+    """Count user + assistant messages (model-visible).
+
+    只计算模型可见的消息，排除系统消息和压缩边界消息，
+    用于 ExtractionCoordinator 追踪提取进度。
+    """
+    from cc.models.messages import AssistantMessage, UserMessage
+
+    return sum(1 for m in messages if isinstance(m, (UserMessage, AssistantMessage)))
+
+
+class ExtractionCoordinator:
+    """Serializes memory extraction with coalescing.
+
+    P3b: 提取协调器，解决并发提取的竞态问题。设计要点：
+    - 同一时刻只允许一个提取任务运行（避免并发写 MEMORY.md 导致数据损坏）
+    - 如果提取运行期间有新轮次到来，设置 dirty 标记而非启动新提取
+    - 当前提取完成后，若 dirty 标记已设置则自动重新提取
+    - 保证最后一个轮次一定会被扫描到（不丢失工作）
+    """
+
+    def __init__(self) -> None:
+        # 标记当前是否有提取任务正在运行
+        self._running = False
+        # dirty 标记：提取运行期间如果有新轮次到来，置为 True
+        self._dirty = False
+        # 上次提取时已处理的可见消息总数，用于计算增量
+        self._last_extracted_count = 0
+        # 互斥锁，确保同一时刻只有一个提取任务进入临界区
+        self._lock = asyncio.Lock()
+
+    @property
+    def last_extracted_count(self) -> int:
+        return self._last_extracted_count
+
+    async def request_extraction(
+        self,
+        messages: list[Message],
+        cwd: str,
+        call_model: Any,
+        claude_dir: Any = None,
+    ) -> list[str]:
+        """Request an extraction. Coalesces if one is already running.
+
+        如果已有提取在运行，只设置 dirty 标记然后立即返回（coalescing），
+        避免多个提取并发争抢资源。
+
+        Returns list of saved memory names (empty if coalesced/skipped).
+        """
+        if self._running:
+            # 另一个提取正在运行，设置 dirty 标记让它完成后重新提取
+            self._dirty = True
+            logger.debug("Extraction coalesced — will rerun after current finishes")
+            return []
+
+        all_saved: list[str] = []
+        async with self._lock:
+            self._running = True
+            try:
+                # 使用 while 循环实现"提取-检查-重提取"模式：
+                # 每次提取前先清除 dirty，提取完后若 dirty 再次被设置则继续循环
+                while True:
+                    self._dirty = False
+                    current_visible = _count_visible(messages)
+                    # 计算自上次提取以来的增量消息数
+                    increment = current_visible - self._last_extracted_count
+
+                    if increment >= MIN_NEW_MESSAGES:
+                        saved = await extract_memories(
+                            messages, cwd,
+                            call_model=call_model,
+                            new_message_count=increment,
+                            claude_dir=claude_dir,
+                        )
+                        # 更新水位线，下次只提取新增部分
+                        self._last_extracted_count = current_visible
+                        all_saved.extend(saved)
+
+                    if not self._dirty:
+                        # 提取期间没有新轮次到来，可以安全退出
+                        break
+                    # dirty 标记被设置，说明提取期间有新消息，需要重新扫描
+                    logger.debug("Extraction rerun — dirty flag set")
+            finally:
+                self._running = False
+
+        return all_saved

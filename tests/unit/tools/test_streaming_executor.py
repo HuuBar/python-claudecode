@@ -26,6 +26,9 @@ class SlowTool(Tool):
         await asyncio.sleep(self._delay)
         return ToolResult(content=f"done after {self._delay}s")
 
+    def is_concurrency_safe(self, tool_input: dict[str, Any]) -> bool:
+        return True  # P1a: enable parallel execution for this test tool
+
 
 class TestStreamingToolExecutor:
     async def test_tools_start_immediately(self) -> None:

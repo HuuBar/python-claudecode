@@ -65,6 +65,8 @@ select = [
 [tool.ruff.lint.per-file-ignores]
 # Prompt text files contain long lines copied verbatim from TS source
 "cc/prompts/sections.py" = ["E501"]
+"cc/prompts/coordinator_prompt.py" = ["E501"]
+"cc/prompts/teammate_prompt.py" = ["E501"]
 "cc/compact/compact.py" = ["E501"]
 "cc/memory/extractor.py" = ["E501"]
 
